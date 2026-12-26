@@ -45,7 +45,7 @@ kind: Ingress
 metadata:
   name: the-app-hub-ingress
   annotations:
-    cert-manager.io/cluster-issuer: "lets-encrypt-staging"
+    cert-manager.io/cluster-issuer: "lets-encrypt-prod"
 spec:
   ingressClassName: traefik-ingress-controller
   rules:
