@@ -40,18 +40,3 @@ resource "helm_release" "external_dns" {
   ]
 }
 
-resource "helm_release" "argocd" {
-  name             = "argocd"
-  repository       = "https://argoproj.github.io/argo-helm"
-  chart            = "argo-cd"
-  version          = "10.20.13"
-  timeout          = 600
-  namespace        = "argocd"
-  create_namespace = true
-
-  values = [
-    file("${path.module}/helm-values/argocd.yml")
-  ]
-
-
-}
