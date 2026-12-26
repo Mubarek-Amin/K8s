@@ -142,7 +142,35 @@
 
  - ExternalDNS - Instead of manually adding records pointing to the ingress controller when a new hostname is created, ExternalDNS runs in the cluster and watches for ingress resources with hostname rules and auto creates DNS records in your provider. Works well with Cert manager.
 
- - Gateway API - 
+ - Gateway API - the successor to the Ingress API (Ingress is now frozen). **ingress-nginx hit EOL Mar 2026** (no more patches) and its planned replacement InGate was scrapped, so the K8s project points everyone here. Splits responsibilities: GatewayClass (who implements it) → Gateway (the listener/LB) → HTTPRoute (routing rules), so app teams own routes without touching the LB. Implemented by Traefik, Envoy Gateway, Istio. On EKS the controller options are Traefik (keeps cert-manager + external-dns) or AWS Load Balancer Controller (real ALBs + ACM).
+
+ - Finding charts - use **Artifact Hub** (artifacthub.io) to discover + verify (Official/Verified Publisher badge), then install from the **project's OWN official repo**, never a third-party repackage. Bitnami's free charts/images died Aug 2025 → their charts no longer pull. cert-manager = charts.jetstack.io (set `crds.enabled=true` or Certificate/Issuer resources fail "no matches for kind").
+
+### Helm & installing it via Terraform
+
+- **Helm** = the package manager for K8s (apt/brew/npm, for clusters). A **chart** = a pre-built bundle of all the k8s objects an app needs (Deployments, CRDs, RBAC, SA). One install creates them all. **helm_release** = Terraform calling `helm install`.
+- **repo + chart decoder** — never invent them. A tutorial's CLI maps 1:1 onto helm_release:
+  - `helm repo add jetstack https://charts.jetstack.io` → **repository** = that URL
+  - `helm install cert-manager jetstack/cert-manager` → **name** = release name (1st arg), **chart** = the bit AFTER the slash
+  - Find them on the project's OWN docs install page (or Artifact Hub → Install tab). Never a third-party repackage.
+- **Values** = overrides, nothing more. **Default-first**: install with none; most charts just work. Only set a value when a requirement needs it. The project docs name the few that matter; `helm show values <repo/chart>` is the full reference manual. **Never type a value name you haven't seen there** — inventing keys (IngressShim, wait-for, installCRDS) just gets ignored.
+- **Two layers, don't confuse them**: (1) **Helm values** = how the app is INSTALLED. (2) the app's own **CRDs** (cert-manager's ClusterIssuer/Certificate) = how it's CONFIGURED — separate manifests applied AFTER install, NOT values.
+- **Static file vs yamlencode**: `values = [file("x.yml")]` for fixed values; `values = [yamlencode({...})]` (or `set`) when a value is a **Terraform reference** (e.g. an IRSA role ARN) — a static .yml can't hold a TF reference. (`values` wants a list of STRINGS; `file()` already returns one → `[file(...)]`, not `[[file(...)]]`.)
+- **The helm provider = the bridge** into the cluster: needs host + CA + an `aws eks get-token` exec block, or helm_release has nowhere to deploy. Declaring `required_providers { helm }` is NOT enough — you need a `provider "helm"` block.
+- **401 vs 403** (classic EKS confusion):
+  - 401 "server has asked the client to provide credentials" = NOT authenticated → your IAM principal isn't mapped in the cluster. In EKS your IAM identity is a nobody until an **access entry** maps it.
+  - 403 "forbidden / cannot create X" = authenticated but NOT authorized → the access entry has no admin policy, OR RBAC hasn't propagated yet (grant-and-use in the same apply = a race → just re-apply).
+  - Lab: `enable_cluster_creator_admin_permissions = true` (admin to whoever applies). Prod: set it false + explicit `access_entries` (named roles → scoped policies) = least-privilege + auditable.
+- **Prod reality**: many teams DON'T use the Terraform helm provider at all — Terraform does infra, **GitOps (ArgoCD/Flux)** installs apps from YAML in git. Avoids exactly these ordering/propagation races.
+
+### IRSA (giving a pod an AWS role)
+- SA annotation `eks.amazonaws.com/role-arn: <arn>` → the pod assumes that role via OIDC (`AssumeRoleWithWebIdentity`). The role's trust is scoped to `system:serviceaccount:<ns>:<sa>` + the cluster's OIDC provider.
+- `AssumeRoleWithWebIdentity 403 AccessDenied` = the role doesn't exist, or its trust doesn't match the pod's namespace:SA.
+- The `iam-role-for-service-accounts` module adds a **random suffix** to the role name (`use_name_prefix = true` default → safe create-before-destroy). So **reference `module.X.arn`**, never a hardcoded name. To pin an exact name instead: `use_name_prefix = false`.
+
+### cert-manager & external-dns (installed in this lab)
+- cert-manager Helm value: `crds.enabled: true` (else Certificate/Issuer resources fail "no matches for kind"). The **ACME challenge** (proving domain ownership to Let's Encrypt) lives in a **ClusterIssuer** CRD, not values: HTTP-01 (serve a token via ingress :80) vs **DNS-01** (a TXT record in Route53 — needs the cert-manager IRSA role).
+- external-dns values: `provider: aws`, `policy: upsert-only` (create/update, NEVER delete — `sync` can prune and needs a `txtOwnerId` for ownership), `domainFilters`, and the SA annotation with its OWN `external_dns` role (not cert-manager's).
 
 ### Security In K8s
 - Security chain - Authentication, Authorisation, Admission Control, Audit Logging 
@@ -191,5 +219,16 @@
 
 - Essential debugging - `kubectl top <pods or nodes>` (Shows live resource usage) `kubectl logs -f <pod name> ( <-c container-name> )` `-p for prevois container instance` (Streams logs from a running container) and `kubectl describe` shows events
 
-- 
+### Troubleshooting — lab war stories
+
+**EKS node group fails: `NodeCreationFailure: Unhealthy nodes` (23 Dec 2026)**
+- What it means: the EC2 nodes booted but never went **Ready**, so EKS failed the node group. "Unhealthy" = never became Ready, NOT "instance didn't launch".
+- Debug method (generalises to any cluster): node unhealthy → did it even go Ready? → why not? → a node CANNOT be Ready without a CNI → is kube-system actually populated? → `kubectl get ds -n kube-system`.
+- My cause: kube-system was **EMPTY** — no aws-node/kube-proxy/coredns. The eks module **v21 renamed `cluster_addons` → `addons`** and does NOT bootstrap self-managed addons, so I'd installed none → no CNI → nodes never Ready.
+- Fix: add an `addons` block (vpc-cni, kube-proxy, coredns, eks-pod-identity-agent). Put **`before_compute = true`** on vpc-cni so the CNI installs BEFORE the node group — else deadlock: NG waits for Ready nodes → nodes wait for the CNI → CNI waits for the NG.
+- Dead ends I ruled out first (and how): NAT egress (private route table had `0.0.0.0/0 → nat-…`), node authz (access entry for the node role existed), serial console (clean through nodeadm — and remember the console does NOT show kubelet/CNI post-boot logs, those live in journald).
+- Side lesson: my own IAM principal had no access entry → kubectl 401 ("server asked the client to provide credentials"). In EKS your IAM principal is a nobody until mapped via an **access entry**. Quick fix `aws eks create-access-entry` + `associate-access-policy` (AmazonEKSClusterAdminPolicy); proper fix is in Terraform (`enable_cluster_creator_admin_permissions`).
+- Addon names (coredns/kube-proxy/vpc-cni) are **AWS EKS names, not Terraform** — list valid ones with `aws eks describe-addon-versions --kubernetes-version <v>`.
+
+**Drill:** spin a fresh EKS cluster with NO addons block → confirm the node group fails + kube-system empty → add the `addons` block with `before_compute` on vpc-cni → watch it go ACTIVE. Predict the kube-system pod counts first (DaemonSet = one per node, Deployment = fixed replicas).
 

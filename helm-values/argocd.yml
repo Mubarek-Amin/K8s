@@ -1,0 +1,13 @@
+configs:
+  params:
+    server.insecure: true
+server:
+  service:
+    type: ClusterIP
+  ingress:
+    enabled: true
+    ingressClassName: traefik-ingress-controller
+    hostname: argocd.lab.amin-mubarek.com
+    annotations:
+      cert-manager.io/cluster-issuer: lets-encrypt-staging
+    tls: true

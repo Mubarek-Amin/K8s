@@ -1,0 +1,14 @@
+provider: aws
+
+policy: upsert-only
+
+env:
+  - name: AWS_DEFAULT_REGION
+    value: eu-west-2
+
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::304035489951:role/external_dns"
+
+domainFilters:
+- lab.amin-mubarek.com
